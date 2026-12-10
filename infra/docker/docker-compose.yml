@@ -2,6 +2,7 @@ name: sentinel-databases
 volumes:
   pg-data:
   mysql-data:
+  mysql-nobinlog-data:
   mariadb-data:
   rustfs-data:
   rustfs-logs:
@@ -22,9 +23,25 @@ services:
     networks:
       - sentinel
     ports:
-      - "3307:3306"
+      - "${SENTINEL_MYSQL_PORT:-3307}:3306"
     volumes:
       - mysql-data:/var/lib/mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: sentinel
+      MYSQL_USER: sentinel
+      MYSQL_PASSWORD: sentinel
+  # MySQL with binary logging DISABLED, for the #185 negative e2e case (spec 062):
+  # an incremental-enabled backup job pointed here must be refused at preflight
+  # with a log_bin reason, before any dump runs. Not published on the host: the
+  # sentinel container reaches it over the `sentinel` network as `mysql-nobinlog`.
+  mysql-nobinlog:
+    image: docker.io/mysql:lts
+    command: ["--disable-log-bin"]
+    networks:
+      - sentinel
+    volumes:
+      - mysql-nobinlog-data:/var/lib/mysql
     environment:
       MYSQL_ROOT_PASSWORD: root
       MYSQL_DATABASE: sentinel
@@ -36,7 +53,7 @@ services:
     networks:
       - sentinel
     ports:
-      - "3306:3306"
+      - "${SENTINEL_MARIADB_PORT:-3306}:3306"
     volumes:
       - mariadb-data:/var/lib/mysql
     environment:
@@ -58,11 +75,18 @@ services:
     # also keeps the server compatible with the pg18 client tools in the
     # dev image (pg_dump 18 emits `SET transaction_timeout`, a PG17+ GUC).
     image: docker.io/postgres:17-alpine
+    # summarize_wal=on is the server state the incremental preflight probes for
+    # postgres (#185: `SHOW summarize_wal`). Without it every incremental-enabled
+    # job is refused with wal_summary_disabled, so the spec 062 chain scenarios
+    # could not build a chain. wal_level stays at the image default (replica).
+    # WAL archiving is NOT configured: no code path consumes archived WAL yet,
+    # because PITR replay is not implemented (#148). Add it with that fix.
+    command: ["postgres", "-c", "summarize_wal=on"]
     hostname: pgdb
     networks:
       - sentinel
     ports:
-      - "5432:5432"
+      - "${SENTINEL_PG_PORT:-5432}:5432"
     volumes:
       - pg-data:/var/lib/postgresql/data
     environment:
@@ -86,8 +110,8 @@ services:
     networks:
       - sentinel
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "${SENTINEL_RUSTFS_PORT:-9000}:9000"
+      - "${SENTINEL_RUSTFS_CONSOLE_PORT:-9001}:9001"
     volumes:
       - rustfs-data:/data
       - rustfs-logs:/logs

@@ -17,6 +17,14 @@
 #                to disappear once the environment is provisioned. Issue REQUIRED.
 #   scaffold     A placeholder that never asserted anything. Issue REQUIRED.
 #   permanent    Deliberate and lasting exclusion. Issue field is "-".
+#   defect       A scenario that runs for real and recognises a known open defect
+#                by its exact signature. Issue REQUIRED. When the defect is fixed the
+#                signature disappears, the real assertion runs, and the entry goes
+#                stale, which fails the suite until it is removed.
+#
+# KEYS. Go test skips use <package>::<TestName>. Scenario skips raised by
+# scripts/e2e.sh itself (declared_skip) use scripts/e2e.sh::<name>; those are
+# checked by check_script_skip_allowlist, in both directions, like the Go ones.
 #
 # NOT FOR FAILURES. A test that fails is not a test that skipped. The six engine
 # tests that fail on a host lacking pg_dump, mysqldump and mariadb-dump are
@@ -52,3 +60,12 @@ tests/integration/incremental::TestPostgresChainResetAtDepthBoundary | scaffold 
 tests/integration/incremental::TestIncrementalFallbackRequiresExplicitConfirmation | scaffold | #185 | scaffold, no assertions; confirm_full_fallback path never exercised
 tests/integration/incremental::TestMySQLBinlogIncrementalRestoreFlow | scaffold | #176 | scaffold, no assertions; binlog discovery fixed (#190), still needs the I09 live MySQL fixture
 tests/integration/incremental::TestMongoDBOplogIncrementalRestore_Integration | scaffold | #176 | scaffold, no assertions; requires a live MongoDB replica set, no specific defect issue yet
+
+# ---------------------------------------------------------------------------
+# defect: spec 062 scenarios that run and detect a known open defect.
+# ---------------------------------------------------------------------------
+scripts/e2e.sh::restore_pitr_data | defect | #148 | PITR restore refused with missing_advanced_metadata: manifests never advertise pitr or a recoverable window, and no recovery target is applied
+scripts/e2e.sh::restore_incremental_data | defect | #263, #149 | restore_mode incremental always fails: the target is staged by job name (#263); once fixed, no post-restore verification handler is wired (#149)
+scripts/e2e.sh::restore_verify_runs | defect | #149 | verify_after_restore: true always fails: no post-restore verification handler is wired
+scripts/e2e.sh::retention_apply_sidecars | defect | #159 | retention apply deletes the artifact but leaves its .manifest.json sidecar
+scripts/e2e.sh::validate_chain_missing_member | defect | #262 | restore validate-chain reports a chain valid when a member artifact is missing (it marks every member present)

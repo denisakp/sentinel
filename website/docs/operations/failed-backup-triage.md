@@ -118,8 +118,8 @@ sentinel backup --config sentinel.yaml
 
 A trimmed copy of the configuration containing only the failing job works equally well and does not risk leaving `enabled: false` behind. Whichever you choose, keep `history_db_path` pointing at the same database so the replay lands in the same history.
 
-:::caution `sentinel backup force-full --job <name>` cannot be invoked
-It looks like the per-job runner, but the subcommand never registers `--config` while still requiring it, so it fails with `unknown flag: --config` when you pass it and `--config is required` when you do not. Tracked as issue #136.
+:::caution `sentinel backup force-full --job <name>` is not a per-job runner
+It runs one job, but it always takes a **full** backup and starts a new incremental chain at index 0. Use it only when that is what you want. It requires both `--config` and `--job` (on builds that predate the fix for issue #136 it could not be invoked at all).
 :::
 
 If the failure needs no configuration change at all and you only want to confirm connectivity, a flag-only run is the cheapest probe:

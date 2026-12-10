@@ -30,25 +30,21 @@ Nothing on this page changes data, with the single exception of `sentinel securi
 
 On `sentinel backup chain-status`, `backup chain-list`, `backup force-full`, or `schedule stop`.
 
-These subcommands read `--config` but never register it, and the parent's flag is local rather than persistent, so it is not inherited. Dropping the flag does not help either:
+On a build that predates the fix for issue #136, the three `backup` subcommands read `--config` without registering it, so they cannot run at all. Current builds register it, and each of the three takes it as a required flag of its own:
 
-```text
-$ sentinel backup chain-status --job shop --config sentinel.yaml
-Error: unknown flag: --config
-
-$ sentinel backup chain-status --job shop
-Error: --config is required
+```bash
+sentinel backup chain-status --config sentinel.yaml --job shop
+sentinel backup chain-list --config sentinel.yaml --chain-id <chain-id>
+sentinel backup force-full --config sentinel.yaml --job shop
 ```
 
-No argument ordering satisfies both. There is no workaround; the commands cannot run. Tracked as issue #136.
-
-Use `sentinel monitor list --config sentinel.yaml --job <name>` instead of `chain-status` and `chain-list`; its `CHAIN` column shows `<chain-id>#<index>` for every run. To force a fresh chain in place of `force-full`, see [Recovering a broken incremental chain](./chain-corruption-recovery.md).
+If you still see `unknown flag: --config` on one of these three, upgrade. `sentinel monitor list --config sentinel.yaml --job <name>` shows the same chain state in its `CHAIN` column (`<chain-id>#<index>`) on any build.
 
 `schedule stop` has its own message, below.
 
 ### `Error: --config is required`
 
-Same three `backup` subcommands, invoked without the flag. See above. Every other command that needs a configuration file accepts `--config` normally.
+Same three `backup` subcommands, invoked without the flag: each of them requires `--config` explicitly. Pass it, as shown above.
 
 ### `Error: failed to load config "<path>": failed to read config file: open <path>: no such file or directory`
 

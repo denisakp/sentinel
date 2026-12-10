@@ -1,6 +1,6 @@
 ---
 title: Recovering a broken incremental chain
-description: "Detect a broken incremental lineage with validate-chain and repair, then start a clean chain: the three chain subcommands cannot be invoked."
+description: "Detect a broken incremental lineage with validate-chain and repair, then start a clean chain with backup force-full."
 sidebar_position: 6
 ---
 
@@ -9,7 +9,7 @@ An incremental chain has a gap, a mismatched baseline, or a missing link, and li
 :::warning Read this before you plan around a chain
 Two things constrain every option on this page.
 
-**The three chain subcommands cannot be invoked at all.** `sentinel backup chain-status`, `chain-list` and `force-full` each require `--config` but never register it, so they fail whether you pass the flag or not (issue #136). The project README documents them with `--config`; that has never worked.
+**`validate-chain` does not notice a missing link.** It plans from the target artifact's manifest alone and treats every member that manifest names as present, so a chain whose baseline or intermediate artifact has been deleted from storage is still reported valid. Tracked as issue #262. Confirm that every link's artifact exists, with `sentinel backup chain-list` and a listing of the storage backend, before you trust a clean result.
 
 **An incremental chain still cannot be restored to completion, intact or not.** On PostgreSQL the planner accepts the request, staging now resolves the whole chain correctly (issue #150, fixed), the engine restore runs, and the job then fails at the post-restore verification gate because no call site supplies a verification handler (issue #149). The target has been written to by the time that failure appears. On MySQL, MariaDB and MongoDB the planner rejects incremental mode outright. So repairing a chain does not buy you a chain restore; it buys you correct lineage bookkeeping and a clean starting point.
 
@@ -59,7 +59,7 @@ Two codes that look like corruption and are not:
 
 - The source database must still be reachable, because the recovery is a fresh full backup taken from it.
 - The storage backend must be writable, and must have room for a full artifact alongside the existing chain. Do not delete anything first.
-- Capture the current chain state before changing configuration. `sentinel monitor list` is the only working view of it:
+- Capture the current chain state before changing configuration. `sentinel backup chain-status --config sentinel.yaml --job shop` gives the latest link and its chain ID, `sentinel backup chain-list --config sentinel.yaml --chain-id <id>` lists that chain's links, and `sentinel monitor list` shows every chain at once:
 
 ```bash
 sentinel monitor list --config sentinel.yaml --job shop --last 30d 2>&1 | tee chain-before.txt
@@ -72,7 +72,7 @@ ID                                    JOB   TYPE         CHAIN               STA
 f590c7fc-560e-477e-85a8-6fceb011d7a2  shop  full         chain-1785951976#0  success  2026-08-05 17:46:16  77ms      -
 ```
 
-The `CHAIN` column is `<chain-id>#<index>`. The gap at index 1 above is the break, and it is visible here without any chain subcommand.
+The `CHAIN` column is `<chain-id>#<index>`. The gap at index 1 above is the break.
 
 :::caution `monitor list` prints to stderr
 `sentinel monitor list … > chain-before.txt` produces an empty file. Use `2>&1 | tee`, as above. Tracked as issue #165.
@@ -117,11 +117,25 @@ The job must be configured with `restore_mode: incremental`, or the command refu
 `sentinel restore dry-run` is not a third check: it prints the job's configured fields without invoking the planner, so it passes for jobs that cannot run. Tracked as issue #152.
 :::
 
+:::caution `validate-chain` does not check that links exist
+A chain whose baseline artifact has been deleted from storage is still reported valid, because the command marks every link named in the target manifest as present without looking for it. Tracked as issue #262. `sentinel repair --dry-run` reports a deleted artifact as `artifact_missing`; use it as the existence check.
+:::
+
 ### 2. Start a new chain
 
-The next backup run is planned as a fresh full at index 0 whenever the current chain index has reached `max_chain_depth`. That comparison uses the value in your **current** configuration, not the value the chain was created with, so lowering it forces the reset that `backup force-full` cannot deliver.
+`backup force-full` takes a full backup and starts a new chain at index 0. The next incremental run descends from it.
 
-Set `max_chain_depth` to a value at or below the current index shown in the `CHAIN` column:
+```bash
+sentinel backup force-full --config sentinel.yaml --job shop
+```
+
+```text
+Forced full backup completed for job shop
+```
+
+The message is printed on stderr. Both `--config` and `--job` are required.
+
+An alternative that needs no new command: the next backup run is planned as a fresh full at index 0 whenever the current chain index has reached `max_chain_depth`. That comparison uses the value in your **current** configuration, not the value the chain was created with, so lowering it also forces a reset. Set `max_chain_depth` to a value at or below the current index shown in the `CHAIN` column:
 
 ```yaml
 databases:
