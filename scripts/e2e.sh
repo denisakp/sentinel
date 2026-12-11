@@ -65,7 +65,10 @@ done
 AZURITE_CONN_STRING="DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tiq/K+Y/3cAoRQ==;BlobEndpoint=http://host.docker.internal:10000/devstoreaccount1;"
 
 # RustFS / S3 creds (matches infra/dataset/.env)
-S3_ENDPOINT="http://host.docker.internal:9000"
+# MinIO from docker-compose.e2e.yml, reached over the docker network rather than
+# the host port: a host-published endpoint can silently hit another project's
+# S3 bound to :9000.
+S3_ENDPOINT="${SENTINEL_S3_ENDPOINT:-http://minio:9000}"
 S3_ACCESS_KEY="minioadmin"
 S3_SECRET_KEY="minioadmin"
 S3_BUCKET="sentinel-e2e"
@@ -242,6 +245,121 @@ assert_rejected() {
   printf '%s\n' "  [stdout] ${out:-<empty>}" | head -8
 }
 
+# ---------------------------------------------------------------------------
+# Value assertions (spec 062)
+#
+# The helpers above assert that a command succeeded or refused. The advanced
+# scenarios need more: that the database a restore produced holds exactly the
+# rows expected, which an exit code cannot show.
+# ---------------------------------------------------------------------------
+
+# assert_equals <label> <expected> <actual>
+# Compares trimmed values. On a mismatch both sides are printed, so a failure
+# names what came back rather than only that something differed.
+assert_equals() {
+  local label="$1" expected actual
+  expected="$(printf '%s' "$2" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+  actual="$(printf '%s' "$3" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+  if [[ "$expected" == "$actual" ]]; then
+    ok "$label"
+  else
+    fail "$label (value mismatch)"
+    printf '%s\n' "  [expected] ${expected:-<empty>}" | head -8
+    printf '%s\n' "  [actual]   ${actual:-<empty>}" | head -8
+  fi
+}
+
+# pg_query <database> <sql>
+# Runs a query in the compose pgsql service and prints unaligned, tuples-only
+# rows joined with '|'. Errors go to stderr so a broken query cannot pass as an
+# empty result set that happens to match.
+pg_query() {
+  local db="$1" sql="$2"
+  docker compose -f "$INFRA_DIR/docker-compose.yml" exec -T pgsql \
+    psql -U sentinel -d "$db" -v ON_ERROR_STOP=1 -At -c "$sql"
+}
+
+# pg_seed <database> <file-under-infra/dataset/e2e>
+# Loads one of the deterministic spec 062 seed files into the pgsql service.
+pg_seed() {
+  local db="$1" file="$DATASET_DIR/e2e/$2"
+  docker compose -f "$INFRA_DIR/docker-compose.yml" exec -T pgsql \
+    psql -U sentinel -d "$db" -v ON_ERROR_STOP=1 -q < "$file"
+}
+
+# pg_recreate_db <database>
+# Drops and recreates an empty restore target. Fails loudly if it cannot.
+pg_recreate_db() {
+  pg_query sentinel "DROP DATABASE IF EXISTS $1;" >/dev/null &&
+    pg_query sentinel "CREATE DATABASE $1;" >/dev/null
+}
+
+# assert_query_equals <label> <database> <sql> <expected>
+# Expected rows are newline-separated, columns '|'-separated, exactly as
+# pg_query prints them. Order the query (ORDER BY) so the comparison is stable.
+assert_query_equals() {
+  local label="$1" db="$2" sql="$3" expected="$4" actual
+  if ! actual="$(pg_query "$db" "$sql" 2>&1)"; then
+    fail "$label (query failed in database '$db')"
+    printf '%s\n' "$actual" | head -5 | sed 's/^/  [psql] /'
+    return
+  fi
+  assert_equals "$label" "$expected" "$actual"
+}
+
+# run_split <command> [args...]
+# Runs sentinel with stdout and stderr captured SEPARATELY into RUN_OUT and
+# RUN_ERR, and the exit status into RUN_RC. Scenarios that must assert on which
+# stream carried what (FR-011, FR-012) use this instead of the merging helpers.
+run_split() {
+  local errfile
+  errfile="$(mktemp)"
+  RUN_RC=0
+  RUN_OUT="$(sentinel "$@" 2>"$errfile")" || RUN_RC=$?
+  RUN_ERR="$(cat "$errfile")"
+  rm -f "$errfile"
+}
+
+# Declared skips for this script's own scenarios (FR-014).
+#
+# A bare `skip` is counted and named in the summary, but nothing stops it from
+# becoming permanent. declared_skip ties a scenario skip to an allowlist entry
+# keyed `scripts/e2e.sh::<name>`: an unrecorded key fails the suite, and
+# check_script_skip_allowlist (run at the end of main) fails on an entry for this
+# script that did not skip. Both directions, as for the Go integration skips.
+SCRIPT_SKIP_PREFIX="scripts/e2e.sh::"
+OBSERVED_SCRIPT_SKIPS=()
+
+declared_skip() {
+  local name="$1" message="$2" key ekey found=false
+  key="${SCRIPT_SKIP_PREFIX}${name}"
+  OBSERVED_SCRIPT_SKIPS+=("$key")
+  while IFS='|' read -r ekey _; do
+    [[ "$ekey" == "$key" ]] && { found=true; break; }
+  done <<< "$(_allowlist_entries)"
+  if [[ "$found" == true ]]; then
+    skip "$message (declared: $key)"
+  else
+    fail "$key skipped but is not in scripts/e2e-skip-allowlist.txt (record it with a reason and issue, or fix it)"
+  fi
+}
+
+check_script_skip_allowlist() {
+  local ekey s found
+  while IFS='|' read -r ekey _; do
+    [[ "$ekey" == "${SCRIPT_SKIP_PREFIX}"* ]] || continue
+    found=false
+    for s in ${OBSERVED_SCRIPT_SKIPS[@]+"${OBSERVED_SCRIPT_SKIPS[@]}"}; do
+      [[ "$s" == "$ekey" ]] && { found=true; break; }
+    done
+    # An `if`, not `[[ ]] && fail`: the latter returns 1 when the last entry is
+    # found, which under set -e aborts the run before the summary.
+    if [[ "$found" == false ]]; then
+      fail "stale allowlist entry: $ekey no longer skips; remove it from scripts/e2e-skip-allowlist.txt"
+    fi
+  done <<< "$(_allowlist_entries)"
+}
+
 wait_healthy() {
   local service="$1"
   local max=30
@@ -286,7 +404,7 @@ setup() {
     -d "{\"name\":\"$GCS_BUCKET\"}" >/dev/null 2>&1 || true
 
   # Create S3 bucket in RustFS (best-effort)
-  log "Creating S3 bucket '$S3_BUCKET' in RustFS..."
+  log "Creating S3 bucket '$S3_BUCKET' in MinIO..."
   docker run --rm --network "$NETWORK" \
     --add-host=host.docker.internal:host-gateway \
     --entrypoint sh \
@@ -536,6 +654,9 @@ test_integration() {
   local entry ekey allowed_keys=()
   while IFS='|' read -r ekey ecat eissue ereason; do
     [[ -z "${ekey:-}" ]] && continue
+    # Entries for this script's own scenarios are checked by
+    # check_script_skip_allowlist, not against Go test skips.
+    [[ "$ekey" == "${SCRIPT_SKIP_PREFIX}"* ]] && continue
     allowed_keys+=("$ekey")
   done <<< "$(_allowlist_entries)"
 
@@ -1516,8 +1637,824 @@ restores:
       backup_path: postgres-e2e.sql
 EOF
 
+  # Spec 062 / FR-001: assert on the restored DATA, not only the exit code.
+  # Seed the deterministic probe table, take a fresh full backup that includes it,
+  # restore with restore_mode: full (the default), and compare row for row.
+  if ! pg_seed sentinel pg_restore_seed.sql >/dev/null 2>&1; then
+    fail "restore real: could not seed e2e_restore_probe"
+    return
+  fi
+  assert_exit_ok "restore real: full backup including the probe table" \
+    backup --config /configs/restore-real.yaml
+  pg_recreate_db sentinel_restore >/dev/null 2>&1 || true
+
   assert_exit_ok "restore run pg-e2e-restore-real" \
     restore run pg-e2e-restore-real --config /configs/restore-real.yaml
+  assert_query_equals "restore real: restored rows equal the seeded rows (restore_mode: full)" \
+    sentinel_restore "SELECT id, label FROM e2e_restore_probe ORDER BY id;" \
+    "$(printf '1|alpha\n2|bravo\n3|charlie')"
+
+  pg_query sentinel "DROP TABLE IF EXISTS e2e_restore_probe;" >/dev/null 2>&1 || true
+}
+
+# ===========================================================================
+# Spec 062: advanced surfaces (second e2e slice)
+#
+# KNOWN-DEFECT PATTERN. Several of these surfaces are broken on develop by open
+# defects. A scenario that hits one does not pass and is not silently dropped:
+# it runs for real, recognises the defect by its exact signature, and records a
+# declared_skip naming the issue. When the defect is fixed the signature
+# disappears, the real assertion runs, and the allowlist entry goes stale, which
+# fails the suite until the entry is removed. The scenario cannot quietly stay
+# a skip after the fix, and cannot quietly pass before it.
+# ===========================================================================
+
+# Signature of #149: no production caller wires a post-restore verification
+# handler, so every restore that requires verification fails after the data has
+# landed. restore_mode incremental and pitr require it unconditionally.
+DEFECT_149_SIGNATURE="verification handler is required"
+# #263: incremental restore stages the target by the manifest's backup_id, which
+# is the job name, so staging fails before the data lands.
+DEFECT_263_SIGNATURE="restore source object not found: pg-chain-e2e$"
+
+# Signature of #148: backup manifests never advertise the pitr capability or a
+# recoverable window, so the planner refuses every PITR restore.
+DEFECT_148_SIGNATURE="missing_advanced_metadata\|pitr_window_unavailable"
+
+# newest_artifact <glob-prefix> [dir]: newest backup artifact (not a sidecar)
+# whose name starts with the prefix, in dir (default $BACKUPS_DIR). Names embed a
+# timestamp, so a sort is enough.
+newest_artifact() {
+  ( cd "${2:-$BACKUPS_DIR}" && ls -1 "$1"* 2>/dev/null | grep -v '\.manifest\.json$' | sort | tail -1 ) || true
+}
+
+# manifest_field <artifact-name> <json-key> [dir]: first string value of a key
+# in the artifact's manifest sidecar, in dir (default $BACKUPS_DIR).
+manifest_field() {
+  sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" \
+    "${3:-$BACKUPS_DIR}/$1.manifest.json" 2>/dev/null | head -1 || true
+}
+
+# store_checksums <dir>: one line per file, "<sha256>  <relative path>", sorted.
+store_checksums() {
+  ( cd "$1" && find . -type f -print0 | sort -z | xargs -0 shasum -a 256 2>/dev/null ) || true
+}
+
+# json_parses <file>: true when the file is valid JSON, using whichever parser
+# the host has. Fails loudly rather than passing when none is available.
+json_parses() {
+  if command -v jq >/dev/null 2>&1; then
+    jq -e . "$1" >/dev/null 2>&1
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$1" >/dev/null 2>&1
+  else
+    echo "no JSON parser (jq or python3) on the host" >&2
+    return 2
+  fi
+}
+
+require_sqlite3() {
+  if ! command -v sqlite3 >/dev/null 2>&1; then
+    fail "$1: sqlite3 is required on the host to seed and read the history DB"
+    return 1
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# US2: the incremental preflight (#185) refuses unfit servers, passes fit ones
+# ---------------------------------------------------------------------------
+test_incremental_preflight() {
+  log ""
+  log "=== Suite: incremental preflight (#185) [spec 062 US2] ==="
+
+  # mysql.binlog_path is statically validated at config load (must exist and be
+  # a directory inside the sentinel container), so it is provided for every
+  # mysql job. Whether log_bin is ON is the server state the preflight probes.
+  mkdir -p "$WORKSPACE/binlogs"
+
+  # `sentinel backup --config` runs every job in the file (there is no --job
+  # flag), so each case gets a config of its own.
+  write_preflight_config() {
+    local name="$1" body="$2"
+    cat > "$CONFIGS_DIR/preflight-$name.yaml" <<EOF
+version: "1.0"
+log_format: text
+history_db_path: /workspace/.sentinel/history.db
+
+defaults:
+  storage:
+    type: local
+    local_path: /workspace/backups
+
+databases:
+$body
+EOF
+  }
+
+  write_preflight_config mysql-nobinlog "  mysql-nobinlog-incr:
+    type: mysql
+    host: mysql-nobinlog
+    port: 3306
+    username: sentinel
+    password_env: DEV_MYSQL_PASSWORD
+    database: sentinel
+    output: mysql-nobinlog-incr.sql
+    mysql:
+      binlog_path: /workspace/binlogs
+    incremental_backup:
+      enabled: true"
+
+  write_preflight_config mongo-standalone "  mongo-standalone-incr:
+    type: mongodb
+    uri: mongodb://mongo:27017
+    database: sentinel
+    output: mongo-standalone-incr
+    incremental_backup:
+      enabled: true"
+
+  write_preflight_config mysql-binlog "  mysql-binlog-incr:
+    type: mysql
+    host: mysql
+    port: 3306
+    username: sentinel
+    password_env: DEV_MYSQL_PASSWORD
+    database: sentinel
+    output: mysql-binlog-incr.sql
+    mysql:
+      binlog_path: /workspace/binlogs
+    incremental_backup:
+      enabled: true"
+
+  rm -f "$BACKUPS_DIR/mysql-nobinlog-incr.sql" "$BACKUPS_DIR/mongo-standalone-incr" \
+        "$BACKUPS_DIR/mysql-binlog-incr.sql"
+
+  # T010: log_bin off -> refused at preflight, reason on stderr, no artifact.
+  assert_rejected "preflight: mysql with log_bin off is refused (log_bin_off on stderr)" \
+    "log_bin_off" backup --config /configs/preflight-mysql-nobinlog.yaml
+  if [[ -e "$BACKUPS_DIR/mysql-nobinlog-incr.sql" ]]; then
+    fail "preflight: a dump artifact was written for the refused mysql job (refusal came after the dump)"
+  else
+    ok "preflight: no dump artifact for the refused mysql job"
+  fi
+
+  # T011: standalone mongod -> refused, no oplog, before dumping.
+  assert_rejected "preflight: standalone mongo is refused (oplog_unavailable_standalone on stderr)" \
+    "oplog_unavailable_standalone" backup --config /configs/preflight-mongo-standalone.yaml
+  if [[ -e "$BACKUPS_DIR/mongo-standalone-incr" ]]; then
+    fail "preflight: a dump artifact was written for the refused mongo job"
+  else
+    ok "preflight: no dump artifact for the refused mongo job"
+  fi
+
+  # T012: binlog on -> the preflight passes and the backup proceeds. Without
+  # this, a check that refused everything would pass the two cases above.
+  assert_exit_ok "preflight: mysql with log_bin on passes and backs up" \
+    backup --config /configs/preflight-mysql-binlog.yaml
+  assert_file_nonempty "preflight: artifact written for the fit mysql server" \
+    "$BACKUPS_DIR/mysql-binlog-incr.sql"
+}
+
+# ---------------------------------------------------------------------------
+# US3 + US1: a real PostgreSQL chain, built once and shared
+# ---------------------------------------------------------------------------
+CHAIN_JOB="pg-chain-e2e"
+# The chain lives in its own directory. Its job sets no `output:`, so members get
+# the generated SENTINEL_<timestamp> names, which would be indistinguishable from
+# other default-named artifacts in the shared backups directory.
+CHAIN_DIR="$BACKUPS_DIR/chain"
+CHAIN_DIR_IN="/workspace/backups/chain"
+CHAIN_BUILT=false
+CHAIN_ID=""
+CHAIN_BASELINE_ARTIFACT=""
+CHAIN_TARGET_ARTIFACT=""
+CHAIN_BASELINE_ID=""
+
+# Prints the value of one "Key: value" line of `backup chain-status`. The command
+# prints through cobra's default writer (stderr), so the streams are merged.
+chain_status_field() {
+  sentinel backup chain-status --config /configs/chain-backup.yaml --job "$CHAIN_JOB" 2>&1 \
+    | sed -n "s/^$1:[[:space:]]*//p" | head -1 || true
+}
+
+write_chain_restore_config() {
+  local from_backup="$1" target="$2"
+  cat > "$CONFIGS_DIR/chain-restore.yaml" <<EOF
+version: "1.0"
+log_format: text
+history_db_path: /workspace/.sentinel/history.db
+
+defaults:
+  storage:
+    type: local
+    local_path: $CHAIN_DIR_IN
+
+databases:
+  $CHAIN_JOB:
+    type: postgres
+    host: pgsql
+    port: 5432
+    username: sentinel
+    password_env: DEV_POSTGRES_PASSWORD
+    database: sentinel
+
+restores:
+  pg-chain-restore:
+    type: postgres
+    enabled: true
+    schedule: "0 3 * * *"
+    host: pgsql
+    port: 5432
+    username: sentinel
+    password_env: DEV_POSTGRES_PASSWORD
+    database: sentinel_restore_chain
+    staging_dir: /workspace/staging
+    restore_mode: incremental
+    incremental_from_backup: "$from_backup"
+    backup_source:
+      type: local
+      local_path: $CHAIN_DIR_IN
+      backup_path: $target
+EOF
+}
+
+build_pg_chain() {
+  mkdir -p "$CHAIN_DIR"
+  cat > "$CONFIGS_DIR/chain-backup.yaml" <<EOF
+version: "1.0"
+log_format: text
+history_db_path: /workspace/.sentinel/history.db
+
+defaults:
+  storage:
+    type: local
+    local_path: $CHAIN_DIR_IN
+
+databases:
+  $CHAIN_JOB:
+    type: postgres
+    host: pgsql
+    port: 5432
+    username: sentinel
+    password_env: DEV_POSTGRES_PASSWORD
+    database: sentinel
+    # No `output:`: the generated default name is distinct per run, so each
+    # member is its own artifact. `output: name-{timestamp}.sql` is NOT expanded
+    # on the single-database postgres path (#193), so every member would
+    # overwrite the previous one.
+    incremental_backup:
+      enabled: true
+      max_chain_depth: 6
+EOF
+
+  if ! pg_seed sentinel pg_chain_seed.sql >/dev/null 2>&1; then
+    fail "chain: could not seed e2e_chain_probe"
+    return 1
+  fi
+
+  local step
+  for step in base inc-1 inc-2; do
+    if [[ "$step" != base ]]; then
+      pg_query sentinel "INSERT INTO e2e_chain_probe (step) VALUES ('$step');" >/dev/null || {
+        fail "chain: could not write step '$step'"; return 1; }
+    fi
+    # Distinct generated name per member (second resolution).
+    sleep 1
+    if ! sentinel backup --config /configs/chain-backup.yaml >/dev/null 2>&1; then
+      fail "chain: backup for step '$step' failed (is summarize_wal=on? see infra/docker/docker-compose.yml)"
+      return 1
+    fi
+    [[ "$step" == base ]] && CHAIN_BASELINE_ARTIFACT="$(newest_artifact SENTINEL_ "$CHAIN_DIR")"
+  done
+
+  CHAIN_TARGET_ARTIFACT="$(newest_artifact SENTINEL_ "$CHAIN_DIR")"
+  CHAIN_BASELINE_ID="$(manifest_field "$CHAIN_TARGET_ARTIFACT" baseline_backup_id "$CHAIN_DIR")"
+  CHAIN_ID="$(chain_status_field 'Chain ID')"
+  if [[ -z "$CHAIN_TARGET_ARTIFACT" || -z "$CHAIN_BASELINE_ID" || -z "$CHAIN_ID" ]]; then
+    fail "chain: could not read the built chain (target='$CHAIN_TARGET_ARTIFACT' baseline_id='$CHAIN_BASELINE_ID' chain_id='$CHAIN_ID')"
+    return 1
+  fi
+  CHAIN_BUILT=true
+}
+
+# T013: chain-status and chain-list report the chain that was built.
+test_chain_status_list() {
+  log ""
+  log "=== Suite: backup chain-status / chain-list [spec 062 US3] ==="
+
+  build_pg_chain || return 0
+
+  assert_equals "chain-status: latest member is incremental" \
+    "incremental" "$(chain_status_field 'Latest Backup Type')"
+  assert_equals "chain-status: latest member has chain index 2 (base + 2 increments)" \
+    "2" "$(chain_status_field 'Chain Index')"
+
+  # chain-list prints a header then one tab-separated row per member.
+  local listing rows
+  listing="$(sentinel backup chain-list --config /configs/chain-backup.yaml --chain-id "$CHAIN_ID" 2>&1)" || true
+  rows="$(printf '%s\n' "$listing" | grep -cE '^[0-9]+[[:space:]]' || true)"
+  assert_equals "chain-list: the chain has exactly 3 members" "3" "$rows"
+  assert_equals "chain-list: member 0 is the full baseline" "full" \
+    "$(printf '%s\n' "$listing" | awk -F'\t' '$1=="0"{print $2}' | head -1)"
+}
+
+# T007 + FR-010a: incremental restore carries every chain member; a chain with a
+# missing member is refused rather than restored from the base alone.
+test_restore_incremental() {
+  log ""
+  log "=== Suite: restore incremental (postgres) [spec 062 US1] ==="
+
+  if [[ "$CHAIN_BUILT" != true ]]; then
+    fail "restore incremental: no chain to restore (test_chain_status_list did not build one)"
+    return
+  fi
+  write_chain_restore_config "$CHAIN_BASELINE_ID" "$CHAIN_TARGET_ARTIFACT"
+  pg_recreate_db sentinel_restore_chain >/dev/null 2>&1 || true
+
+  run_split restore run pg-chain-restore --config /configs/chain-restore.yaml
+  if [[ $RUN_RC -ne 0 ]] && grep -q "$DEFECT_263_SIGNATURE" <<<"$RUN_ERR"; then
+    declared_skip "restore_incremental_data" \
+      "restore incremental: blocked by #263 (the target is staged by job name, so staging always fails)"
+  elif [[ $RUN_RC -ne 0 ]] && grep -q "$DEFECT_149_SIGNATURE" <<<"$RUN_ERR"; then
+    declared_skip "restore_incremental_data" \
+      "restore incremental: blocked by #149 (no verification handler is wired, so restore_mode incremental always fails)"
+  elif [[ $RUN_RC -ne 0 ]]; then
+    fail "restore incremental: restore run failed (exit $RUN_RC)"
+    printf '%s\n' "$RUN_ERR" | tail -8 | sed 's/^/  [stderr] /'
+  else
+    assert_query_equals "restore incremental: restored rows carry the base and both increments" \
+      sentinel_restore_chain "SELECT step FROM e2e_chain_probe ORDER BY step;" \
+      "$(printf 'base\ninc-1\ninc-2')"
+  fi
+
+  # FR-010a: take the baseline out of the store; the restore must refuse.
+  local held="$WORKSPACE/held-baseline.sql"
+  mv "$CHAIN_DIR/$CHAIN_BASELINE_ARTIFACT" "$held" || { fail "chain: could not move the baseline aside"; return; }
+  assert_rejected "restore incremental: a chain missing its baseline is refused" \
+    "not found" restore run pg-chain-restore --config /configs/chain-restore.yaml
+  mv "$held" "$CHAIN_DIR/$CHAIN_BASELINE_ARTIFACT"
+}
+
+# T015: validate-chain accepts the healthy chain and rejects broken ones.
+test_validate_chain() {
+  log ""
+  log "=== Suite: restore validate-chain [spec 062 US3] ==="
+
+  if [[ "$CHAIN_BUILT" != true ]]; then
+    fail "validate-chain: no chain to validate (test_chain_status_list did not build one)"
+    return
+  fi
+
+  write_chain_restore_config "$CHAIN_BASELINE_ID" "$CHAIN_TARGET_ARTIFACT"
+  assert_output_contains "validate-chain: the healthy chain is reported valid" \
+    "Incremental chain is valid" restore validate-chain pg-chain-restore --config /configs/chain-restore.yaml
+
+  # A restore job whose declared baseline is not the chain's own is refused.
+  write_chain_restore_config "not-the-baseline" "$CHAIN_TARGET_ARTIFACT"
+  assert_rejected "validate-chain: a wrong baseline is rejected (incompatible_incremental_baseline)" \
+    "incompatible_incremental_baseline" restore validate-chain pg-chain-restore --config /configs/chain-restore.yaml
+
+  # A chain whose baseline artifact is missing from the store must be rejected.
+  # validate-chain plans from the target manifest alone and marks every member
+  # present, so today it reports such a chain valid.
+  write_chain_restore_config "$CHAIN_BASELINE_ID" "$CHAIN_TARGET_ARTIFACT"
+  local held="$WORKSPACE/held-baseline.sql"
+  mv "$CHAIN_DIR/$CHAIN_BASELINE_ARTIFACT" "$held" || { fail "chain: could not move the baseline aside"; return; }
+  run_split restore validate-chain pg-chain-restore --config /configs/chain-restore.yaml
+  mv "$held" "$CHAIN_DIR/$CHAIN_BASELINE_ARTIFACT"
+  if [[ $RUN_RC -eq 0 ]] && grep -q "Incremental chain is valid" <<<"$RUN_OUT$RUN_ERR"; then
+    declared_skip "validate_chain_missing_member" \
+      "validate-chain: reports a chain with a missing member as valid (it never checks member artifacts exist)"
+  elif [[ $RUN_RC -ne 0 && -n "$RUN_ERR" ]]; then
+    ok "validate-chain: a chain with a missing member is rejected, with a reason on stderr"
+  else
+    fail "validate-chain: missing member neither accepted nor rejected on stderr (exit $RUN_RC)"
+  fi
+}
+
+# T014: force-full starts a new base, and the next backup descends from it.
+test_force_full() {
+  log ""
+  log "=== Suite: backup force-full [spec 062 US3] ==="
+
+  if [[ "$CHAIN_BUILT" != true ]]; then
+    fail "force-full: no existing chain (test_chain_status_list did not build one)"
+    return
+  fi
+
+  sleep 1
+  assert_output_contains "force-full: reports a forced full backup" \
+    "Forced full backup completed" backup force-full --config /configs/chain-backup.yaml --job "$CHAIN_JOB"
+
+  local new_chain
+  new_chain="$(chain_status_field 'Chain ID')"
+  assert_equals "force-full: the latest member is a full backup" "full" "$(chain_status_field 'Latest Backup Type')"
+  assert_equals "force-full: the new base has chain index 0" "0" "$(chain_status_field 'Chain Index')"
+  if [[ -n "$new_chain" && "$new_chain" != "$CHAIN_ID" ]]; then
+    ok "force-full: a new chain was started"
+  else
+    fail "force-full: chain id did not change (before '$CHAIN_ID', after '$new_chain')"
+  fi
+
+  sleep 1
+  assert_exit_ok "force-full: next backup runs" backup --config /configs/chain-backup.yaml
+  assert_equals "force-full: next backup descends from the new base (same chain)" \
+    "$new_chain" "$(chain_status_field 'Chain ID')"
+  assert_equals "force-full: next backup is chain index 1" "1" "$(chain_status_field 'Chain Index')"
+}
+
+# ---------------------------------------------------------------------------
+# US1: PITR (#148) and post-restore verification (#149)
+# ---------------------------------------------------------------------------
+test_restore_pitr() {
+  log ""
+  log "=== Suite: restore pitr (postgres) [spec 062 US1] ==="
+
+  if ! pg_seed sentinel pg_pitr_seed.sql >/dev/null 2>&1; then
+    fail "pitr: could not seed e2e_pitr_probe"
+    return
+  fi
+
+  cat > "$CONFIGS_DIR/pitr-backup.yaml" <<EOF
+version: "1.0"
+log_format: text
+history_db_path: /workspace/.sentinel/history.db
+
+defaults:
+  storage:
+    type: local
+    local_path: /workspace/backups
+
+databases:
+  pg-pitr-e2e:
+    type: postgres
+    host: pgsql
+    port: 5432
+    username: sentinel
+    password_env: DEV_POSTGRES_PASSWORD
+    database: sentinel
+    output: pg-pitr-e2e.sql
+EOF
+
+  # Research Decision 7: the base backup comes FIRST, then A, T, B.
+  assert_exit_ok "pitr: base backup taken before the writes" backup --config /configs/pitr-backup.yaml
+  pg_query sentinel "INSERT INTO e2e_pitr_probe (marker) VALUES ('A');" >/dev/null || { fail "pitr: could not write A"; return; }
+  sleep 2
+  local target
+  target="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  sleep 2
+  pg_query sentinel "INSERT INTO e2e_pitr_probe (marker) VALUES ('B');" >/dev/null || { fail "pitr: could not write B"; return; }
+
+  write_pitr_restore_config() {
+    cat > "$CONFIGS_DIR/pitr-restore.yaml" <<EOF
+version: "1.0"
+log_format: text
+history_db_path: /workspace/.sentinel/history.db
+
+defaults:
+  storage:
+    type: local
+    local_path: /workspace/backups
+
+databases:
+  pg-pitr-e2e:
+    type: postgres
+    host: pgsql
+    port: 5432
+    username: sentinel
+    password_env: DEV_POSTGRES_PASSWORD
+    database: sentinel
+    output: pg-pitr-e2e.sql
+
+restores:
+  pg-pitr-restore:
+    type: postgres
+    enabled: true
+    schedule: "0 3 * * *"
+    host: pgsql
+    port: 5432
+    username: sentinel
+    password_env: DEV_POSTGRES_PASSWORD
+    database: sentinel_restore_pitr
+    staging_dir: /workspace/staging
+    restore_mode: pitr
+    pitr_timestamp: "$1"
+    backup_source:
+      type: local
+      local_path: /workspace/backups
+      backup_path: pg-pitr-e2e.sql
+EOF
+  }
+
+  # Edge case, runs live: a target before the base backup is refused.
+  write_pitr_restore_config "2000-01-01T00:00:00Z"
+  assert_rejected "pitr: a target before the base backup is refused (planner reason on stderr)" \
+    "restore planning rejected" restore run pg-pitr-restore --config /configs/pitr-restore.yaml
+
+  # The positive case: A present, B absent.
+  write_pitr_restore_config "$target"
+  pg_recreate_db sentinel_restore_pitr >/dev/null 2>&1 || true
+  run_split restore run pg-pitr-restore --config /configs/pitr-restore.yaml
+  if [[ $RUN_RC -ne 0 ]] && grep -q "$DEFECT_148_SIGNATURE" <<<"$RUN_ERR"; then
+    declared_skip "restore_pitr_data" \
+      "pitr: blocked by #148 (manifests never advertise the pitr capability or a recoverable window)"
+  elif [[ $RUN_RC -ne 0 ]]; then
+    fail "pitr: restore run failed (exit $RUN_RC)"
+    printf '%s\n' "$RUN_ERR" | tail -8 | sed 's/^/  [stderr] /'
+  else
+    assert_query_equals "pitr: restore to T keeps A and drops B" \
+      sentinel_restore_pitr "SELECT marker FROM e2e_pitr_probe ORDER BY marker;" "A"
+  fi
+
+  pg_query sentinel "DROP TABLE IF EXISTS e2e_pitr_probe;" >/dev/null 2>&1 || true
+}
+
+# T009 / FR-004: verification is proven by the recorded result, not the exit code.
+test_restore_verify_runs() {
+  log ""
+  log "=== Suite: restore verify_after_restore [spec 062 US1] ==="
+
+  require_sqlite3 "verify_after_restore" || return
+
+  pg_seed sentinel pg_restore_seed.sql >/dev/null 2>&1 || { fail "verify: could not seed"; return; }
+
+  cat > "$CONFIGS_DIR/verify-restore.yaml" <<EOF
+version: "1.0"
+log_format: text
+history_db_path: /workspace/.sentinel/history.db
+
+defaults:
+  storage:
+    type: local
+    local_path: /workspace/backups
+
+databases:
+  pg-verify-restore-src:
+    type: postgres
+    host: pgsql
+    port: 5432
+    username: sentinel
+    password_env: DEV_POSTGRES_PASSWORD
+    database: sentinel
+    output: pg-verify-restore-src.sql
+
+restores:
+  pg-verify-restore:
+    type: postgres
+    enabled: true
+    schedule: "0 3 * * *"
+    host: pgsql
+    port: 5432
+    username: sentinel
+    password_env: DEV_POSTGRES_PASSWORD
+    database: sentinel_restore_verify
+    staging_dir: /workspace/staging
+    verify_after_restore: true
+    backup_source:
+      type: local
+      local_path: /workspace/backups
+      backup_path: pg-verify-restore-src.sql
+EOF
+
+  assert_exit_ok "verify: source backup" backup --config /configs/verify-restore.yaml
+  pg_recreate_db sentinel_restore_verify >/dev/null 2>&1 || true
+
+  run_split restore run pg-verify-restore --config /configs/verify-restore.yaml
+  if [[ $RUN_RC -ne 0 ]] && grep -q "$DEFECT_149_SIGNATURE" <<<"$RUN_ERR"; then
+    declared_skip "restore_verify_runs" \
+      "verify: blocked by #149 (verify_after_restore always fails; no verification handler is wired)"
+  elif [[ $RUN_RC -ne 0 ]]; then
+    fail "verify: restore run failed (exit $RUN_RC)"
+    printf '%s\n' "$RUN_ERR" | tail -8 | sed 's/^/  [stderr] /'
+  else
+    assert_equals "verify: the recorded run has verification_passed = 1" "1" \
+      "$(sqlite3 "$HISTORY_DB" "SELECT verification_passed FROM restore_executions WHERE restore_name='pg-verify-restore' ORDER BY timestamp DESC LIMIT 1;" 2>&1)"
+  fi
+
+  pg_query sentinel "DROP TABLE IF EXISTS e2e_restore_probe;" >/dev/null 2>&1 || true
+}
+
+# ---------------------------------------------------------------------------
+# FR-017: remote dump streaming round-trip (#164)
+# ---------------------------------------------------------------------------
+test_remote_dump_roundtrip() {
+  log ""
+  log "=== Suite: remote dump round-trip, S3 (#164) [spec 062] ==="
+
+  pg_seed sentinel pg_restore_seed.sql >/dev/null 2>&1 || { fail "s3 round-trip: could not seed"; return; }
+
+  cat > "$CONFIGS_DIR/s3-roundtrip.yaml" <<EOF
+version: "1.0"
+log_format: text
+history_db_path: /workspace/.sentinel/history.db
+
+defaults:
+  storage:
+    type: s3
+    s3_bucket: $S3_BUCKET
+    s3_bucket_endpoint: $S3_ENDPOINT
+    s3_region: $S3_REGION
+    s3_access_key_id_env: SENTINEL_S3_ACCESS_KEY
+    s3_secret_access_key_env: SENTINEL_S3_SECRET_KEY
+
+databases:
+  pg-s3-roundtrip:
+    type: postgres
+    host: pgsql
+    port: 5432
+    username: sentinel
+    password_env: DEV_POSTGRES_PASSWORD
+    database: sentinel
+    output: pg-s3-roundtrip.sql
+
+restores:
+  pg-s3-roundtrip-restore:
+    type: postgres
+    enabled: true
+    schedule: "0 3 * * *"
+    host: pgsql
+    port: 5432
+    username: sentinel
+    password_env: DEV_POSTGRES_PASSWORD
+    database: sentinel_restore_s3
+    staging_dir: /workspace/staging
+    backup_source:
+      type: s3
+      s3_bucket: $S3_BUCKET
+      s3_bucket_endpoint: $S3_ENDPOINT
+      s3_region: $S3_REGION
+      s3_access_key_id_env: SENTINEL_S3_ACCESS_KEY
+      s3_secret_access_key_env: SENTINEL_S3_SECRET_KEY
+      backup_path: pg-s3-roundtrip.sql
+EOF
+
+  assert_exit_ok "s3 round-trip: backup streams to S3" backup --config /configs/s3-roundtrip.yaml
+  pg_recreate_db sentinel_restore_s3 >/dev/null 2>&1 || true
+  assert_exit_ok "s3 round-trip: restore from S3" \
+    restore run pg-s3-roundtrip-restore --config /configs/s3-roundtrip.yaml
+  assert_query_equals "s3 round-trip: restored rows equal the seeded rows" \
+    sentinel_restore_s3 "SELECT id, label FROM e2e_restore_probe ORDER BY id;" \
+    "$(printf '1|alpha\n2|bravo\n3|charlie')"
+
+  pg_query sentinel "DROP TABLE IF EXISTS e2e_restore_probe;" >/dev/null 2>&1 || true
+}
+
+# ---------------------------------------------------------------------------
+# US4: retention deletes what it says and reports what it does
+# ---------------------------------------------------------------------------
+
+# seed_retention_job <job> <dir> <name:day:type:chain:index>...
+# Writes one artifact + manifest sidecar per entry and a success history row.
+# Day N means N days ago, so entries are listed newest first.
+seed_retention_job() {
+  local job="$1" dir="$2"; shift 2
+  mkdir -p "$BACKUPS_DIR/$dir"
+  local spec name day btype chain idx ts
+  for spec in "$@"; do
+    IFS=: read -r name day btype chain idx <<<"$spec"
+    printf '%s' "$name" > "$BACKUPS_DIR/$dir/$name.sql"
+    printf '{"backup_id":"%s"}\n' "$name" > "$BACKUPS_DIR/$dir/$name.sql.manifest.json"
+    ts="2026-08-$(printf '%02d' $((20 - day))) 06:00:00+00:00"
+    sqlite3 "$HISTORY_DB" "INSERT INTO backup_executions
+      (id, backup_name, database_type, timestamp, status, storage_backend, file_path, file_size_bytes, backup_type, chain_id, chain_index, created_at)
+      VALUES ('$job-$name','$job','postgres','$ts','success','local','/workspace/backups/$dir/$name.sql',4,
+              NULLIF('$btype',''), NULLIF('$chain',''), NULLIF('$idx','') , '$ts');" \
+      || fail "retention: could not seed history row $job/$name"
+  done
+}
+
+write_retention_config() {
+  cat > "$CONFIGS_DIR/retention-062.yaml" <<EOF
+version: "1.0"
+log_format: text
+history_db_path: /workspace/.sentinel/history.db
+
+defaults:
+  storage:
+    type: local
+    local_path: /workspace/backups
+
+databases:
+  ret-e2e:
+    type: postgres
+    host: pgsql
+    port: 5432
+    username: sentinel
+    password_env: DEV_POSTGRES_PASSWORD
+    database: sentinel
+    output: ret-e2e.sql
+    retention:
+      keep_last: 1
+  ret-chain-e2e:
+    type: postgres
+    host: pgsql
+    port: 5432
+    username: sentinel
+    password_env: DEV_POSTGRES_PASSWORD
+    database: sentinel
+    output: ret-chain-e2e.sql
+    retention:
+      keep_last: 1
+  ret-fail-e2e:
+    type: postgres
+    host: pgsql
+    port: 5432
+    username: sentinel
+    password_env: DEV_POSTGRES_PASSWORD
+    database: sentinel
+    output: ret-fail-e2e.sql
+    retention:
+      keep_last: 1
+EOF
+}
+
+test_retention_062() {
+  log ""
+  log "=== Suite: retention dry-run / apply / failure [spec 062 US4] ==="
+
+  require_sqlite3 "retention" || return
+  write_retention_config
+
+  # keep_last: 1 over three backups selects the two older ones.
+  seed_retention_job ret-e2e ret "r0:0:full::" "r1:1:full::" "r2:2:full::"
+
+  # T016: dry-run deletes nothing, checked byte for byte.
+  local before after
+  before="$(store_checksums "$BACKUPS_DIR/ret")"
+  assert_output_contains "retention dry-run: reports r1 as a deletion candidate" "r1.sql" \
+    retention apply --config /configs/retention-062.yaml --job ret-e2e --dry-run
+  after="$(store_checksums "$BACKUPS_DIR/ret")"
+  if [[ -n "$before" && "$before" == "$after" ]]; then
+    ok "retention dry-run: the store is byte-for-byte unchanged"
+  else
+    fail "retention dry-run: the store changed"
+    diff <(printf '%s\n' "$before") <(printf '%s\n' "$after") | head -10 | sed 's/^/  [diff] /'
+  fi
+
+  # T017: apply deletes exactly the selection; survivors are the keep set.
+  assert_exit_ok "retention apply: exits 0" \
+    retention apply --config /configs/retention-062.yaml --job ret-e2e
+  assert_equals "retention apply: the kept artifact set is exactly r0" "r0.sql" \
+    "$(cd "$BACKUPS_DIR/ret" && ls -1 *.sql 2>/dev/null | tr '\n' ' ')"
+  if [[ -e "$BACKUPS_DIR/ret/r1.sql.manifest.json" || -e "$BACKUPS_DIR/ret/r2.sql.manifest.json" ]]; then
+    declared_skip "retention_apply_sidecars" \
+      "retention apply: blocked by #159 (deleted backups leave their .manifest.json sidecars behind)"
+  else
+    ok "retention apply: the deleted backups' sidecars are gone too"
+  fi
+  assert_file_nonempty "retention apply: the kept backup's sidecar survives" \
+    "$BACKUPS_DIR/ret/r0.sql.manifest.json"
+
+  # T017 edge: the active chain's baseline is protected even when the policy
+  # would select it. c2 (newest, index 2) is kept by keep_last; c0 is its base.
+  seed_retention_job ret-chain-e2e retchain \
+    "c2:0:incremental:chainA:2" "c1:1:incremental:chainA:1" "c0:2:full:chainA:0"
+  assert_exit_ok "retention apply (chain): exits 0" \
+    retention apply --config /configs/retention-062.yaml --job ret-chain-e2e
+  assert_equals "retention apply (chain): the active baseline c0 and the newest c2 survive" \
+    "c0.sql c2.sql" "$(cd "$BACKUPS_DIR/retchain" && ls -1 *.sql 2>/dev/null | sort | tr '\n' ' ')"
+
+  # T018: a deletion that cannot succeed exits non-zero, reported on stderr.
+  # A non-empty directory in place of the file defeats os.Remove even as root.
+  seed_retention_job ret-fail-e2e retfail "f0:0:full::" "f1:1:full::"
+  rm -f "$BACKUPS_DIR/retfail/f1.sql"
+  mkdir -p "$BACKUPS_DIR/retfail/f1.sql"
+  printf 'x' > "$BACKUPS_DIR/retfail/f1.sql/blocker"
+  assert_rejected "retention apply: a deletion failure exits non-zero, reported on stderr" \
+    "retention delete failed" retention apply --config /configs/retention-062.yaml --job ret-fail-e2e
+  rm -rf "$BACKUPS_DIR/retfail/f1.sql"
+}
+
+# ---------------------------------------------------------------------------
+# US5: machine-readable output survives redirection
+# ---------------------------------------------------------------------------
+test_monitor_export_redirect() {
+  log ""
+  log "=== Suite: monitor export redirected to a file [spec 062 US5] ==="
+
+  local out="$WORKSPACE/monitor-export-redirect.json"
+  run_split monitor export --config /configs/local.yaml --format json
+  printf '%s\n' "$RUN_OUT" > "$out"
+
+  if [[ $RUN_RC -ne 0 ]]; then
+    fail "monitor export: exited $RUN_RC"
+    printf '%s\n' "$RUN_ERR" | tail -5 | sed 's/^/  [stderr] /'
+    return
+  fi
+  if [[ -n "$(tr -d '[:space:]' < "$out")" ]]; then
+    ok "monitor export: stdout redirected to a file is non-empty"
+  else
+    fail "monitor export: stdout redirected to a file is empty (payload went elsewhere)"
+  fi
+  if json_parses "$out"; then
+    ok "monitor export: the redirected file parses as JSON"
+  else
+    fail "monitor export: the redirected file does not parse as JSON"
+  fi
+  if grep -q '"BackupName"' <<<"$RUN_ERR"; then
+    fail "monitor export: payload records appeared on stderr"
+  else
+    ok "monitor export: no payload on stderr (diagnostics only)"
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -1550,16 +2487,32 @@ main() {
   test_monitor
   test_retention
   test_retention_gfs
+  test_retention_062
   test_restore_dryrun
   test_restore_real
+  # Spec 062 advanced surfaces. Restore and preflight sit with the existing
+  # restore scenarios; the chain scenarios share one chain and run in order
+  # (build -> restore -> validate -> force-full, which starts a new chain last).
+  test_restore_pitr
+  test_restore_verify_runs
+  test_incremental_preflight
+  test_chain_status_list
+  test_restore_incremental
+  test_validate_chain
+  test_force_full
+  test_monitor_export_redirect
   test_encryption
   test_s3_backup
   test_remote_encrypted_backup
+  test_remote_dump_roundtrip
   test_azure_backup
   test_gcs_backup
   test_storage_status
   test_db_migrate
   test_scheduler
+
+  # Declared scenario skips must match the allowlist in both directions.
+  check_script_skip_allowlist
 
   log ""
   log "========================================"

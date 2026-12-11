@@ -4,6 +4,7 @@ COMPOSE_E2E := $(INFRA_DIR)/docker-compose.e2e.yml
 NETWORK     := sentinel
 IMAGE       := sentinel-dev:local
 MONGO_NAME  := sentinel-mongo
+SENTINEL_MONGO_PORT ?= 27017
 
 .PHONY: e2e e2e-quick e2e-fast infra-up infra-down build-image clean help lint-redact-stderr lint bench-small bench-matrix test-census demo-assert-rejected
 
@@ -112,15 +113,15 @@ _network:
 		|| (echo "[make] Creating network '$(NETWORK)'..." && docker network create $(NETWORK))
 
 _db-up:
-	@echo "[make] Starting DB stack (postgres, mysql, mariadb)..."
-	@docker compose -f $(COMPOSE_DB) up -d pgsql mysql mariadb
+	@echo "[make] Starting DB stack (postgres, mysql, mysql-nobinlog, mariadb)..."
+	@docker compose -f $(COMPOSE_DB) up -d pgsql mysql mysql-nobinlog mariadb
 	@echo "[make] Waiting for DBs to be ready..."
-	@bash scripts/wait-healthy.sh pgsql mysql mariadb
+	@bash scripts/wait-healthy.sh pgsql mysql mysql-nobinlog mariadb
 
 _mongo-up:
 	@echo "[make] Starting MongoDB..."
 	@docker rm -f $(MONGO_NAME) 2>/dev/null || true
-	@docker run -d --name $(MONGO_NAME) --network $(NETWORK) --network-alias mongo -p 27017:27017 mongo:8.2
+	@docker run -d --name $(MONGO_NAME) --network $(NETWORK) --network-alias mongo -p $(SENTINEL_MONGO_PORT):27017 mongo:8.2
 	@sleep 3
 
 _e2e-emulators-up:
